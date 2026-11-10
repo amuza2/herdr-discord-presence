@@ -5,27 +5,34 @@ Shows the focused Herdr folder and whether an agent is running in Discord Rich P
 ## Setup
 
 1. Create a Discord application at <https://discord.com/developers/applications>.
-2. Add image assets named `herdr` and `agent` under **Rich Presence → Art Assets**.
-3. Build the Rust plugin:
+2. Upload every PNG in `assets/discord/` under **Rich Presence → Art Assets**, using the
+   filename without `.png` as its asset key (`pi.png` → `pi`).
+3. Install the plugin (Herdr clones it, runs `cargo build --release`, and registers it; the
+   default application ID is already configured):
+
+   ```sh
+   herdr plugin install AndrewGlez/herdr-discord-presence
+   herdr plugin enable local.discord-presence
+   ```
+
+   Update later with `herdr plugin update local.discord-presence`. When developing from a
+   local checkout instead, build it yourself and link it:
 
    ```sh
    cargo build --release
-   ```
-
-4. Link the plugin (the default application ID is already configured):
-
-   ```sh
    herdr plugin link ~/herdr-discord-presence
-   herdr plugin enable local.discord-presence
    ```
 
 The startup hook runs after Herdr restores its session and polls every five seconds.
 Discord must be running locally. Set `HERDR_DISCORD_INTERVAL` to change the interval.
 Set `HERDR_DISCORD_CLIENT_ID` to override the default application ID.
 
-`res/pi.png` is a local Pi reference asset. Discord RPC cannot display local file paths:
-upload this PNG to the Discord application as an asset named `pi`. The Herdr logo asset
-should be named `logo` (the plugin uses it when no agent-specific image is available).
+The large image uses the selected agent asset; the small badge uses its state asset. Upload
+all 21 PNGs in `assets/discord/` to the same Discord application.
+
+The icons are original Herdr artwork, using Cord.nvim's `default/dark` PNGs as references
+for dark framing, glyph scale, and palette. The published pack contains PNGs, not an agent
+SVG; no Cord artwork is included. Reference: [vyfor/icons](https://github.com/vyfor/icons).
 
 To start it visibly in a Herdr pane while testing:
 
@@ -47,22 +54,25 @@ even if Herdr's agent record has not appeared yet. For active OpenCode sessions,
 queries the local OpenCode SQLite backend for child sessions updated within the past minute,
 showing their count and aggregate token use.
 
-Upload an OpenCode art asset named `opencode` to show its dedicated image.
 
 For a working Pi agent, presence also reads its local session JSONL and shows the latest
 model and request context size (for example, `pi · working · gpt-5.6-terra · ctx 72.9k`).
 This is local-only.
 
 OMP (`omp`) sessions are detected the same way as OpenCode: from the foreground process
-information even before Herdr's agent record appears. Active OMP sessions reuse the same
+information even before the Herdr agent record appears. Active OMP sessions reuse the same
 session JSONL parser as Pi, so working presence includes the latest model and context size
 (for example, `omp · working · gpt-5.6-terra · ctx 72.9k`), and ready/idle state stays
-distinguishable from a generic terminal. There is no dedicated OMP Discord art asset; the
-plugin renders OMP with the existing `pi` asset while keeping the visible label `omp`.
+distinguishable from a generic terminal. Its large image uses the `omp` asset; the small
+badge shows the current Herdr state.
 
-Presence labels use emoji for the agent (`🤖` pi/omp, `🟩` opencode, `✳️` claude, `⚡` codex,
-`🐙` copilot, `🛸` grok, …), the status (`⚙️` working, `⚠️` blocked, `💤` ready) and the
-focused folder/branch (`📁`, `🌿`).
+Presence uses the matching agent asset as the large image and the state asset as the small
+badge. Agent keys are `pi`, `omp`, `opencode`, `claude`, `codex`; `copilot`, `gemini`,
+`cursor`, `grok`, `qwen`; `kimi`, `devin`, `droid`, `lazygit`, `terminal`; unknown agents
+use `agent`. State keys are `working`, `blocked`, `done`, `idle`, and `git` for Lazygit.
+Agent names remain in the text labels, which keep their existing emojis (`🤖` pi/omp,
+`🟩` opencode, `✳️` claude, `⚡` codex, `🐙` copilot, `🛸` grok, …); folder/branch labels
+remain `📁` and `🌿`.
 
 OMP/Pi subagents are read from the parent session's sibling directory
 (`<session-stem>/*.jsonl`) and collapsed into a count, not listed individually —

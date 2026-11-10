@@ -51,6 +51,51 @@ fn agent_emoji(agent: &str) -> &'static str {
     }
 }
 
+fn agent_asset(agent: &str) -> &'static str {
+    match agent {
+        "pi" => "pi",
+        "omp" => "omp",
+        "opencode" => "opencode",
+        "claude" => "claude",
+        "codex" => "codex",
+        "copilot" => "copilot",
+        "gemini" => "gemini",
+        "cursor" => "cursor",
+        "grok" => "grok",
+        "qwen" => "qwen",
+        "kimi" => "kimi",
+        "devin" => "devin",
+        "droid" => "droid",
+        "lazygit" => "lazygit",
+        "terminal" => "terminal",
+        _ => "agent",
+    }
+}
+
+fn status_asset(status: &str, using_lazygit: bool) -> &'static str {
+    if using_lazygit {
+        return "git";
+    }
+
+    match status {
+        "working" => "working",
+        "blocked" => "blocked",
+        "done" => "done",
+        "idle" => "idle",
+        _ => "working",
+    }
+}
+
+fn status_label(status: &str) -> &'static str {
+    match status {
+        "working" => "Working",
+        "blocked" => "Blocked",
+        "done" => "Done",
+        "idle" => "Idle",
+        _ => "Unknown",
+    }
+}
+
 fn subagent_summary(info: &OmpInfo) -> String {
     if info.subagents.is_empty() {
         return String::new();
@@ -339,7 +384,6 @@ fn update(client: &mut DiscordIpcClient, started_at: i64) -> Result<(), Box<dyn 
         .and_then(|pane_id| if agent == "pi" || agent == "omp" { omp_info(result, pane_id) } else { None });
     let usage_info = pane.and_then(|p| p.get("pane_id")).and_then(Value::as_str)
         .and_then(|pane_id| if !using_opencode && !using_omp && agent != "pi" { agent_usage(result, pane_id) } else { None });
-    let detected_activity = using_lazygit || using_opencode || using_omp || agent != "terminal";
     let default_details = match &branch {
         Some(branch) if workspace != branch => format!("📁 {workspace} · 🌿 {branch}"),
         Some(_) => format!("📁 {workspace}"),
@@ -382,25 +426,72 @@ fn update(client: &mut DiscordIpcClient, started_at: i64) -> Result<(), Box<dyn 
     } else {
         format!("{emoji} {agent_label} · 💤 ready · {pane_count} panes")
     };
-    let image = if using_lazygit { "logo" } else if using_opencode { "opencode" } else {
-        match agent { "pi" | "omp" => "pi", "claude" => "claude", "codex" => "codex", _ => if running { "agent" } else { "logo" } }
-    };
-    let large_text = format!("{emoji} {}", if using_lazygit { "Lazygit" } else if using_opencode { "OpenCode" } else { agent_label });
+    let large_image = agent_asset(if using_lazygit {
+        "lazygit"
+    } else if using_opencode {
+        "opencode"
+    } else {
+        agent_label
+    });
+    let small_image = status_asset(status, using_lazygit);
+    let large_text = format!(
+        "{emoji} {} · {}",
+        if using_lazygit { "Lazygit" } else if using_opencode { "OpenCode" } else { agent_label },
+        status_label(status),
+    );
     client.set_activity(activity::Activity::new()
         .details(&details)
         .state(&state)
         .timestamps(activity::Timestamps::new().start(started_at))
-        .assets({
-            let assets = activity::Assets::new()
-                .large_image(image)
-                .large_text(&large_text);
-            if detected_activity {
-                assets.small_image("logo").small_text("Herdr")
-            } else {
-                assets
-            }
-        }))?;
+        .assets(activity::Assets::new()
+            .large_image(large_image)
+            .large_text(&large_text)
+            .small_image(small_image)
+            .small_text(if using_lazygit { "Git UI" } else { status_label(status) })))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{agent_asset, status_asset};
+
+    #[test]
+    fn providers_select_uploaded_agent_assets() {
+        for (agent, expected) in [
+            ("pi", "pi"),
+            ("omp", "omp"),
+            ("opencode", "opencode"),
+            ("claude", "claude"),
+            ("codex", "codex"),
+            ("copilot", "copilot"),
+            ("gemini", "gemini"),
+            ("cursor", "cursor"),
+            ("grok", "grok"),
+            ("qwen", "qwen"),
+            ("kimi", "kimi"),
+            ("devin", "devin"),
+            ("droid", "droid"),
+            ("lazygit", "lazygit"),
+            ("terminal", "terminal"),
+            ("unknown", "agent"),
+        ] {
+            assert_eq!(agent_asset(agent), expected);
+        }
+    }
+
+    #[test]
+    fn states_select_uploaded_badge_assets() {
+        for (status, expected) in [
+            ("working", "working"),
+            ("blocked", "blocked"),
+            ("done", "done"),
+            ("idle", "idle"),
+            ("unknown", "working"),
+        ] {
+            assert_eq!(status_asset(status, false), expected);
+            assert_eq!(status_asset(status, true), "git");
+        }
+    }
 }
 
 fn run_client(client_id: &str, interval: u64, once: bool, started_at: i64, binary: &Path, built_at: SystemTime) -> Result<(), Box<dyn std::error::Error>> {

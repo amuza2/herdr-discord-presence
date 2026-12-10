@@ -2,6 +2,9 @@
 
 Shows the focused Herdr folder and whether an agent is running in Discord Rich Presence.
 
+<img width="447" height="185" alt="image" src="https://github.com/user-attachments/assets/24324ce8-e10e-4b71-b0b2-e81593eda0c0" />
+
+
 ## Setup
 
 1. Create a Discord application at <https://discord.com/developers/applications>.

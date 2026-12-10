@@ -113,9 +113,12 @@ fn subagent_summary(info: &OmpInfo) -> String {
 }
 
 fn session_usage(path: &Path) -> Option<(String, u64)> {
-    let message = read_to_string(path).ok()?.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|entry| entry.pointer("/message/role").and_then(Value::as_str) == Some("assistant"))
-        .filter(|entry| entry.pointer("/message/usage").is_some()).last()?;
+    let message = read_to_string(path).ok()?.lines().rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|entry| {
+            entry.pointer("/message/role").and_then(Value::as_str) == Some("assistant")
+                && entry.pointer("/message/usage").is_some()
+        })?;
     let model = message.pointer("/message/model").and_then(Value::as_str)?.to_owned();
     let usage = message.pointer("/message/usage")?;
     let context = usage.get("input").and_then(Value::as_u64).unwrap_or(0)
@@ -139,10 +142,10 @@ fn omp_subagent_state(path: &Path) -> &'static str {
                 }
                 _ => {}
             },
-            Some("message") => {
-                if entry.pointer("/message/role").and_then(Value::as_str) == Some("assistant") {
-                    state = "working";
-                }
+            Some("message")
+                if entry.pointer("/message/role").and_then(Value::as_str) == Some("assistant") =>
+            {
+                state = "working";
             }
             _ => {}
         }
@@ -160,7 +163,7 @@ fn omp_info(result: &Value, pane_id: &str) -> Option<OmpInfo> {
     let stale = session.metadata().ok()
         .and_then(|meta| meta.modified().ok())
         .and_then(|modified| modified.elapsed().ok())
-        .map_or(true, |age| age > Duration::from_secs(600));
+        .is_none_or(|age| age > Duration::from_secs(600));
     if stale {
         return None;
     }
@@ -175,7 +178,7 @@ fn omp_info(result: &Value, pane_id: &str) -> Option<OmpInfo> {
         if let Ok(entries) = std::fs::read_dir(parent.join(stem)) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().map_or(true, |ext| ext != "jsonl") {
+                if path.extension().is_none_or(|ext| ext != "jsonl") {
                     continue;
                 }
                 let state = omp_subagent_state(&path);
@@ -196,7 +199,7 @@ fn acquire_broker_lock() -> Result<std::fs::File, Box<dyn std::error::Error>> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| env::temp_dir().join("herdr-discord-presence"));
     create_dir_all(&state_dir)?;
-    let lock = OpenOptions::new().create(true).write(true).open(state_dir.join("presence.lock"))?;
+    let lock = OpenOptions::new().create(true).write(true).truncate(false).open(state_dir.join("presence.lock"))?;
     match lock.try_lock_exclusive() {
         Ok(()) => Ok(lock),
         Err(_) => Err("Discord presence is already managed by another plugin process".into()),
@@ -233,14 +236,7 @@ fn agent_usage(result: &Value, pane_id: &str) -> Option<(String, u64)> {
     let session_path = result.get("agents")?.as_array()?.iter()
         .find(|agent| agent.get("pane_id").and_then(Value::as_str) == Some(pane_id))?
         .pointer("/agent_session/value")?.as_str()?;
-    let message = read_to_string(session_path).ok()?.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|entry| entry.pointer("/message/role").and_then(Value::as_str) == Some("assistant"))
-        .filter(|entry| entry.pointer("/message/usage").is_some()).last()?;
-    let model = message.pointer("/message/model").and_then(Value::as_str)?.to_owned();
-    let usage = message.pointer("/message/usage")?;
-    let context = usage.get("input").and_then(Value::as_u64).unwrap_or(0)
-        .checked_add(usage.get("cacheRead").and_then(Value::as_u64).unwrap_or(0))?;
-    Some((model, context))
+    session_usage(Path::new(session_path))
 }
 
 fn format_tokens(tokens: u64) -> String {
@@ -293,7 +289,7 @@ fn opencode_info(result: &Value, pane_id: &str) -> Option<OpenCodeInfo> {
         + info.pointer("/tokens/cache/read").and_then(Value::as_u64).unwrap_or(0);
     let sql = format!(
         "SELECT DISTINCT s.tokens_input, s.tokens_output, s.tokens_cache_read FROM session s WHERE s.parent_id = '{}' AND (EXISTS (SELECT 1 FROM part p WHERE p.session_id = s.id AND json_extract(p.data, '$.state.status') = 'running') OR EXISTS (SELECT 1 FROM message m WHERE m.session_id = s.id AND json_extract(m.data, '$.role') = 'assistant' AND json_extract(m.data, '$.time.completed') IS NULL))",
-        session_id
+        sql_quote(&session_id)
     );
     let subagents: Vec<Value> = Command::new("opencode").current_dir(cwd).args(["db", &sql, "--format", "json"])
         .output().ok().and_then(|output| serde_json::from_slice(&output.stdout).ok()).unwrap_or_default();
@@ -329,12 +325,15 @@ fn lazygit_state(cwd: &str) -> (String, String) {
 fn release_binary() -> PathBuf {
     env::var("HERDR_PLUGIN_ROOT").map(PathBuf::from)
         .unwrap_or_else(|_| env::current_dir().expect("current directory unavailable"))
-        .join("target/release/herdr-discord-presence")
+        .join("target/release")
+        .join(format!("herdr-discord-presence{}", env::consts::EXE_SUFFIX))
 }
 
 #[cfg(unix)]
-fn reload_if_rebuilt(binary: &Path, built_at: SystemTime) -> Result<(), Box<dyn std::error::Error>> {
-    if binary.metadata()?.modified()? <= built_at { return Ok(()); }
+fn reload_if_rebuilt(binary: &Path, built_at: Option<SystemTime>) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(built_at) = built_at else { return Ok(()); };
+    let Ok(modified) = binary.metadata().and_then(|meta| meta.modified()) else { return Ok(()); };
+    if modified <= built_at { return Ok(()); }
     eprintln!("new release binary detected; hot reloading Discord presence");
     // The inherited advisory lock stays held across exec; do not acquire a second lock.
     env::set_var("HERDR_DISCORD_BROKER_LOCK_HELD", "1");
@@ -343,7 +342,7 @@ fn reload_if_rebuilt(binary: &Path, built_at: SystemTime) -> Result<(), Box<dyn 
 }
 
 #[cfg(not(unix))]
-fn reload_if_rebuilt(_: &Path, _: SystemTime) -> Result<(), Box<dyn std::error::Error>> { Ok(()) }
+fn reload_if_rebuilt(_: &Path, _: Option<SystemTime>) -> Result<(), Box<dyn std::error::Error>> { Ok(()) }
 
 fn update(client: &mut DiscordIpcClient, started_at: i64) -> Result<(), Box<dyn std::error::Error>> {
     let root = snapshot();
@@ -381,9 +380,9 @@ fn update(client: &mut DiscordIpcClient, started_at: i64) -> Result<(), Box<dyn 
         .and_then(|pane_id| if using_opencode { opencode_info(result, pane_id) } else { None });
     // OMP and Pi share the JSONL session format, so both get the subagent/telemetry path.
     let omp = pane.and_then(|p| p.get("pane_id")).and_then(Value::as_str)
-        .and_then(|pane_id| if agent == "pi" || agent == "omp" { omp_info(result, pane_id) } else { None });
+        .and_then(|pane_id| if using_omp || agent == "pi" || agent == "omp" { omp_info(result, pane_id) } else { None });
     let usage_info = pane.and_then(|p| p.get("pane_id")).and_then(Value::as_str)
-        .and_then(|pane_id| if !using_opencode && !using_omp && agent != "pi" { agent_usage(result, pane_id) } else { None });
+        .and_then(|pane_id| if !using_opencode && !using_omp && agent != "pi" && agent != "omp" { agent_usage(result, pane_id) } else { None });
     let default_details = match &branch {
         Some(branch) if workspace != branch => format!("📁 {workspace} · 🌿 {branch}"),
         Some(_) => format!("📁 {workspace}"),
@@ -395,6 +394,7 @@ fn update(client: &mut DiscordIpcClient, started_at: i64) -> Result<(), Box<dyn 
     } else {
         (default_details, String::new())
     };
+    let status_emoji = if status == "blocked" { "⚠️" } else { "⚙️" };
     let state = if using_lazygit {
         format!("🦥 {lazygit_status}")
     } else if using_opencode {
@@ -403,22 +403,21 @@ fn update(client: &mut DiscordIpcClient, started_at: i64) -> Result<(), Box<dyn 
                 let subagents = if info.active_subagents == 0 { String::new() } else {
                     format!(" · 🧩 {} · +{}", info.active_subagents, format_tokens(info.subagent_tokens))
                 };
-                format!("🟩 opencode · ⚙️ working · {} · used {}{subagents}", info.model, format_tokens(info.tokens))
+                format!("🟩 opencode · {status_emoji} {status} · {} · used {}{subagents}", info.model, format_tokens(info.tokens))
             },
             Some(_) => format!("🟩 opencode · 💤 ready · {pane_count} panes"),
-            None if running => "🟩 opencode · ⚙️ working".to_owned(),
+            None if running => format!("🟩 opencode · {status_emoji} {status}"),
             None => format!("🟩 opencode · 💤 ready · {pane_count} panes"),
         }
     } else if let Some(info) = omp {
         let subagents = subagent_summary(&info);
         let model = if info.model.is_empty() { "unknown".to_owned() } else { info.model.clone() };
         if running {
-            format!("{emoji} {agent_label} · ⚙️ {status} · {model} · ctx {}{subagents}", format_tokens(info.tokens))
+            format!("{emoji} {agent_label} · {status_emoji} {status} · {model} · ctx {}{subagents}", format_tokens(info.tokens))
         } else {
             format!("{emoji} {agent_label} · 💤 ready · {pane_count} panes")
         }
     } else if running {
-        let status_emoji = if status == "blocked" { "⚠️" } else { "⚙️" };
         match usage_info {
             Some((model, tokens)) => format!("{emoji} {agent_label} · {status_emoji} {status} · {model} · ctx {}", format_tokens(tokens)),
             None => format!("{emoji} {agent_label} · {status_emoji} {status}"),
@@ -451,9 +450,80 @@ fn update(client: &mut DiscordIpcClient, started_at: i64) -> Result<(), Box<dyn 
     Ok(())
 }
 
+fn run_client(
+    client_id: &str,
+    interval: u64,
+    once: bool,
+    started_at: i64,
+    binary: &Path,
+    built_at: Option<SystemTime>,
+    retry_delay: &mut Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut client = DiscordIpcClient::new(client_id)?;
+    client.connect()?;
+    *retry_delay = Duration::from_secs(1);
+    eprintln!("connected to Discord IPC");
+    update(&mut client, started_at)?;
+    if once { return Ok(()); }
+    loop {
+        thread::sleep(Duration::from_millis(interval));
+        reload_if_rebuilt(binary, built_at)?;
+        update(&mut client, started_at)?;
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if env::args().any(|arg| arg == "--diagnose-opencode") {
+        let root = snapshot();
+        let result = root.get("result").and_then(|r| r.get("snapshot")).unwrap_or(&root);
+        let pane_id = env::args().skip_while(|arg| arg != "--diagnose-opencode").nth(1)
+            .unwrap_or_else(|| result.get("focused_pane_id").and_then(Value::as_str).unwrap_or("").to_owned());
+        println!("pane: {pane_id}");
+        println!("OpenCode telemetry: {:?}", opencode_info(result, &pane_id));
+        return Ok(());
+    }
+    let _broker_lock = if env::var("HERDR_DISCORD_BROKER_LOCK_HELD").as_deref() == Ok("1") {
+        None
+    } else {
+        Some(acquire_broker_lock()?)
+    };
+    let client_id = env::var("HERDR_DISCORD_CLIENT_ID")
+        .unwrap_or_else(|_| DEFAULT_CLIENT_ID.to_owned());
+    let interval = env::var("HERDR_DISCORD_INTERVAL").ok()
+        .and_then(|value| value.parse().ok()).unwrap_or(5_000);
+    let once = env::args().any(|arg| arg == "--once");
+    let started_at = env::var("HERDR_DISCORD_STARTED_AT").ok().and_then(|value| value.parse().ok())
+        .unwrap_or(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64);
+    env::set_var("HERDR_DISCORD_STARTED_AT", started_at.to_string());
+    let binary = release_binary();
+    let built_at = binary.metadata().and_then(|meta| meta.modified()).ok();
+    let mut retry_delay = Duration::from_secs(1);
+    loop {
+        match run_client(&client_id, interval, once, started_at, &binary, built_at, &mut retry_delay) {
+            Ok(()) if once => return Ok(()),
+            Err(error) if once => return Err(error),
+            Ok(()) => eprintln!("Discord IPC connection ended; retrying in {} seconds", retry_delay.as_secs()),
+            Err(error) => eprintln!("Discord presence lost: {error}; retrying in {} seconds", retry_delay.as_secs()),
+        }
+        thread::sleep(retry_delay);
+        retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{agent_asset, status_asset};
+    use super::{
+        agent_asset, format_tokens, omp_subagent_state, session_usage, sql_quote, status_asset,
+        subagent_summary, OmpInfo, OmpSubagent,
+    };
+    use std::{env, fs, path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
+
+    fn temp_jsonl(name: &str, contents: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = env::temp_dir().join(format!("herdr-discord-presence-{name}-{nanos}.jsonl"));
+        fs::write(&path, contents).unwrap();
+        path
+    }
 
     #[test]
     fn providers_select_uploaded_agent_assets() {
@@ -492,55 +562,86 @@ mod tests {
             assert_eq!(status_asset(status, true), "git");
         }
     }
-}
 
-fn run_client(client_id: &str, interval: u64, once: bool, started_at: i64, binary: &Path, built_at: SystemTime) -> Result<(), Box<dyn std::error::Error>> {
-    let mut client = DiscordIpcClient::new(client_id)?;
-    client.connect()?;
-    eprintln!("connected to Discord IPC");
-    update(&mut client, started_at)?;
-    if once { return Ok(()); }
-    loop {
-        thread::sleep(Duration::from_millis(interval));
-        reload_if_rebuilt(binary, built_at)?;
-        update(&mut client, started_at)?;
+    #[test]
+    fn format_tokens_handles_small_and_thousands() {
+        assert_eq!(format_tokens(0), "0");
+        assert_eq!(format_tokens(999), "999");
+        assert_eq!(format_tokens(1_000), "1.0k");
+        assert_eq!(format_tokens(72_940), "72.9k");
     }
-}
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if env::args().any(|arg| arg == "--diagnose-opencode") {
-        let root = snapshot();
-        let result = root.get("result").and_then(|r| r.get("snapshot")).unwrap_or(&root);
-        let pane_id = env::args().skip_while(|arg| arg != "--diagnose-opencode").nth(1)
-            .unwrap_or_else(|| result.get("focused_pane_id").and_then(Value::as_str).unwrap_or("").to_owned());
-        println!("pane: {pane_id}");
-        println!("OpenCode telemetry: {:?}", opencode_info(result, &pane_id));
-        return Ok(());
+    #[test]
+    fn sql_quote_escapes_single_quotes() {
+        assert_eq!(sql_quote("plain"), "plain");
+        assert_eq!(sql_quote("a'b''c"), "a''b''''c");
     }
-    let _broker_lock = if env::var("HERDR_DISCORD_BROKER_LOCK_HELD").as_deref() == Ok("1") {
-        None
-    } else {
-        Some(acquire_broker_lock()?)
-    };
-    let client_id = env::var("HERDR_DISCORD_CLIENT_ID")
-        .unwrap_or_else(|_| DEFAULT_CLIENT_ID.to_owned());
-    let interval = env::var("HERDR_DISCORD_INTERVAL").ok()
-        .and_then(|value| value.parse().ok()).unwrap_or(5_000);
-    let once = env::args().any(|arg| arg == "--once");
-    let started_at = env::var("HERDR_DISCORD_STARTED_AT").ok().and_then(|value| value.parse().ok())
-        .unwrap_or(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64);
-    env::set_var("HERDR_DISCORD_STARTED_AT", started_at.to_string());
-    let binary = release_binary();
-    let built_at = binary.metadata()?.modified()?;
-    let mut retry_delay = Duration::from_secs(1);
-    loop {
-        match run_client(&client_id, interval, once, started_at, &binary, built_at) {
-            Ok(()) if once => return Ok(()),
-            Ok(()) => eprintln!("Discord IPC connection ended; retrying in {} seconds", retry_delay.as_secs()),
-            Err(error) => eprintln!("Discord presence lost: {error}; retrying in {} seconds", retry_delay.as_secs()),
+
+    #[test]
+    fn subagent_summary_formats_present_states_only() {
+        let empty = OmpInfo { model: "m".into(), tokens: 0, subagents: vec![] };
+        assert_eq!(subagent_summary(&empty), "");
+
+        let active = OmpInfo {
+            model: "m".into(),
+            tokens: 0,
+            subagents: vec![
+                OmpSubagent { state: "working" },
+                OmpSubagent { state: "blocked" },
+                OmpSubagent { state: "working" },
+            ],
+        };
+        assert_eq!(subagent_summary(&active), " · 🧩 3 · ⏳2 ⚠️1");
+    }
+
+    #[test]
+    fn session_usage_reads_latest_assistant_entry() {
+        let content = concat!(
+            "not json\n",
+            r#"{"message":{"role":"assistant","model":"old-model","usage":{"input":100,"cacheRead":50}}}"#, "\n",
+            r#"{"message":{"role":"user","model":"ignored","usage":{"input":999}}}"#, "\n",
+            r#"{"message":{"role":"assistant","model":"new-model","usage":{"input":1200,"cacheRead":800}}}"#, "\n",
+            r#"{"message":{"role":"assistant","model":"no-usage"}}"#, "\n",
+        );
+        let path = temp_jsonl("usage", content);
+        let parsed = session_usage(&path);
+        let _ = fs::remove_file(&path);
+        assert_eq!(parsed, Some(("new-model".to_owned(), 2_000)));
+    }
+
+    #[test]
+    fn omp_subagent_state_tracks_last_meaningful_event() {
+        let cases = [
+            ("", "idle"),
+            (r#"{"type":"message","message":{"role":"assistant"}}"#, "working"),
+            (
+                concat!(
+                    r#"{"type":"message","message":{"role":"assistant"}}"#, "\n",
+                    r#"{"type":"custom","customType":"tool_execution_start","data":{"toolName":"ask"}}"#,
+                ),
+                "blocked",
+            ),
+            (
+                concat!(
+                    r#"{"type":"custom","customType":"tool_execution_start","data":{"toolName":"yield"}}"#, "\n",
+                    r#"{"type":"custom","customType":"tool_execution_start","data":{"toolName":"bash"}}"#,
+                ),
+                "working",
+            ),
+            (
+                concat!(
+                    r#"{"type":"message","message":{"role":"assistant"}}"#, "\n",
+                    r#"{"type":"custom","customType":"session_exit"}"#,
+                ),
+                "done",
+            ),
+        ];
+
+        for (idx, (contents, expected)) in cases.iter().enumerate() {
+            let path = temp_jsonl(&format!("state-{idx}"), contents);
+            let actual = omp_subagent_state(&path);
+            let _ = fs::remove_file(&path);
+            assert_eq!(actual, *expected, "case {idx}");
         }
-        if once { return Ok(()); }
-        thread::sleep(retry_delay);
-        retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
     }
 }

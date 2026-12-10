@@ -51,8 +51,8 @@ When the focused pane runs `lazygit`, presence shows `Lazygit · Git UI` instead
 agent state. It includes the current branch, commit count, changed-file count, and upstream
 ahead/behind numbers when available. It also detects `opencode` directly from foreground process information,
 even if Herdr's agent record has not appeared yet. For active OpenCode sessions, it also
-queries the local OpenCode SQLite backend for child sessions updated within the past minute,
-showing their count and aggregate token use.
+queries the local OpenCode SQLite backend for child sessions with running parts or
+in-progress assistant messages, showing their count and aggregate token use.
 
 
 For a working Pi agent, presence also reads its local session JSONL and shows the latest

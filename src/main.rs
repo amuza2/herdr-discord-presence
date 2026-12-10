@@ -5,7 +5,7 @@ use std::{env, fs::{create_dir_all, read_to_string, OpenOptions}, path::{Path, P
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-const DEFAULT_CLIENT_ID: &str = "1532444373130678282";
+const DEFAULT_CLIENT_ID: &str = "1580393785081340006";
 const OPENCODE_CACHE_TTL: Duration = Duration::from_secs(20);
 const PI_CACHE_TTL: Duration = Duration::from_secs(20);
 
